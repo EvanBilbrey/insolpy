@@ -95,3 +95,10 @@
 /Examples/data/glaciernationalpark_example_data/clarketal2015_Stations/ImportLog/f7b17443b5ca4250bba946b5ad33ec3f_Import.xml
 /Examples/data/glaciernationalpark_example_data/clarketal2015_Stations/Index/clarketal2015_Stations_index/Thumbnail/indx
 /Examples/data/glaciernationalpark_example_data/clarketal2015_Stations/clarketal2015_Stations.gdb/gdb
+/Examples/data/pyramid_example_data/cache/gridmet_data.nc
+/Examples/data/pyramid_example_data/WBDHU10/WBDHU10.dbf
+/Examples/data/pyramid_example_data/WBDHU10/WBDHU10.prj
+/Examples/data/pyramid_example_data/WBDHU10/WBDHU10.shp
+/Examples/data/pyramid_example_data/WBDHU10/WBDHU10.shx
+/Examples/pyramid_example/cache/clipped_SRTM_30m.tif
+/Examples/pyramid_example/cache/pyramid_dem_30m.tif
