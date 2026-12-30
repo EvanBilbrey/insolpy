@@ -1,4 +1,4 @@
-name: insolpy
+name: insolpy_xarray
 channels:
   - defaults
   - conda-forge

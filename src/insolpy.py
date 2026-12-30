@@ -1,10 +1,12 @@
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
+import warnings
 from typing import Union, Optional
 
 import geopandas as gpd
-from shapely.geometry import Polygon
+import pandas
+
 import matplotlib.pyplot as plt
 from numba import jit
 import pandas as pd
@@ -15,8 +17,11 @@ import numpy as np
 import insolation.insolf as insol
 from affine import Affine
 import xarray as xr
+import xvec
 from shapely.geometry import Point, Polygon
-
+from rvt.vis import sky_view_factor, slope_aspect
+from pvlib.location import Location
+from pvlib.irradiance import erbs_driesse
 
 class Vector:
     def __init__(self, vector: np.ndarray):
@@ -76,15 +81,13 @@ class Dem:
 
         return Dem(data, transform, resolution, crs, bnds, nodat, filepath=fl)
 
-
-class SunPosCorrections:
-
+class TerrainCorrections:
     def __init__(self,
                  raster: str | Path | Dem,
                  azimuth_res: float,
                  zenith_res: float,
-                 corrections_dset: xr.Dataset | None = None,
-                 verbose: bool = False):
+                 verbose: bool = False,
+                 corrections_dset: xr.Dataset | None = None):
 
         if isinstance(raster, (str, Path)):
             r = Dem.load_raster(raster)
@@ -94,11 +97,11 @@ class SunPosCorrections:
             self.crs = r.crs
             self.bounds = list(r.bounds)
             if self.crs != CRS.from_epsg(4326):
-                self.latlonbounds = transform_bounds(self.crs, CRS.from_epsg(4326), r.bounds[0], r.bounds[1], r.bounds[2], r.bounds[3])
+                self.latlonbounds = transform_bounds(self.crs, CRS.from_epsg(4326), r.bounds[0], r.bounds[1],
+                                                     r.bounds[2], r.bounds[3])
             else:
                 self.latlonbounds = r.bounds
             self.elev_ds_path = raster
-
         else:
             self.datarray = raster.data
             self.data_res = raster.resolution[0]
@@ -122,10 +125,10 @@ class SunPosCorrections:
         self.azimuth_resolution = azimuth_res
         self.zenith_resolution = zenith_res
         self.verbose = verbose
-        self._ref_sunpos = self._get_all_sunpos()
         self.resampled_azimuths = None
         self.resampled_zeniths = None
         self._zarr_path = None
+        self._ref_sunpos = self._get_all_sunpos()
         self.sunpos_grid = self._make_sunpos_grid()
         if corrections_dset is None:
             self._terr_cor = None
@@ -143,10 +146,8 @@ class SunPosCorrections:
     def corrections(self, dataset: xr.Dataset):
         self._terr_cor = dataset
 
-    # From Evan's code - get_correction_reference() function...needs to have an option to output to zarr file or for
-    #   now, hold in memory (for smaller applications). Also, xarray.Dataset, try having separate dimensions with
-    #   indices for azimuth and zenith so you can use xarray's "nearest" search capabilities.
-    def calculate_terrain_corrections(self, output: str | None = None, outpth: str | Path | None = None):
+    def calculate_terrain_corrections(self, output: str | None = None, outpth: str | Path | None = None,
+                                      plane_type: str | None = None):
         """
         Function to calculate the terrain corrections for each sun-position in the resampled sun-position grid using
         the input DEM raster. These calculations can be stored in memory or archived in a zarr database for larger
@@ -162,10 +163,13 @@ class SunPosCorrections:
                 Must contain the file name with or without .zarr extension.
 
         Returns: xr.Dataset | None
-            Depending on the output option, will return an xarray Dataset or None, as the correction surface for
+            Depending on the output option, will return a xarray Dataset or None, as the correction surface for
             each sun-position will be appended to an archive when set to None.
 
         """
+        if plane_type not in ("ghi", "poa"):
+            raise ValueError(
+                f"Invalid plane_type {plane_type!r}. Must be one of ('ghi', 'poa').")
         if output is None:
             cf_array = np.empty((self.datarray.shape[0], self.datarray.shape[1], self.resampled_azimuths.size,
                                  self.resampled_zeniths.size))
@@ -173,15 +177,21 @@ class SunPosCorrections:
                 for j, zv in enumerate(self.resampled_zeniths):
                     sv = insol.normalvector(zv, av)
                     shd = fast_doshade(self.datarray, np.array([av, zv]), self.data_res)
-                    hs = insol.hillshading(dem=self.datarray, dlxy=self.data_res, sunv=sv)
-                    cf = shd * hs
-                    cf_array[:, :, i, j] = cf
+                    if plane_type == "poa":
+                        hs = insol.hillshading(dem=self.datarray, dlxy=self.data_res, sunv=sv)
+                        cf_array[:, :, i, j] = shd * hs
+                    else:
+                        cf_array[:, :, i, j] = shd
+
+
+            description_text = "Solar Radiation multiplicative correction factor that accounts for shade and hillshade."
+            if plane_type == "ghi":
+                description_text = description_text.removesuffix(" and hillshade.") + "."
 
             corr_xds = xr.Dataset(
                 {
                     "correction_factor": (['row', 'column', 'azimuth', 'zenith'], cf_array,
-                                          {'description': "Solar Radiation multiplicative correction factor"
-                                                          " that accounts for terrain slope and shading.",
+                                          {'description': description_text,
                                            'units': "None"})
                 },
                 coords={
@@ -200,19 +210,22 @@ class SunPosCorrections:
                     'elev_path': self.elev_ds_path
                 }
             )
-
             self.corrections = corr_xds
             return corr_xds
-        elif output == 'zarr':
+        elif output == "zarr":
             if outpth is None:
                 raise ValueError("A filepath must be provided when output mode is set to 'zarr'.")
             if isinstance(outpth, str):
                 outpth = Path(outpth)
             self._zarr_path = outpth
+
             template_ds = xr.Dataset(
                 {
-                    "correction_factor": (['row', 'column', 'azimuth', 'zenith'], np.empty((self.datarray.shape[0], self.datarray.shape[1], self.resampled_azimuths.size,
-                                 self.resampled_zeniths.size)),
+                    "correction_factor": (['row', 'column', 'azimuth', 'zenith'],
+                                          np.empty((self.datarray.shape[0],
+                                                    self.datarray.shape[1],
+                                                    self.resampled_azimuths.size,
+                                                    self.resampled_zeniths.size)),
                                           {'description': "Solar Radiation multiplicative correction factor"
                                                           " that accounts for terrain slope and shading.",
                                            'units': "None"})
@@ -224,8 +237,8 @@ class SunPosCorrections:
                     "zenith": self.resampled_zeniths
                 },
                 attrs={
-                    'crs': self.crs.to_wkt(),
-                    'transform': list(self.transform)[0:6],
+                    "crs": self.crs.to_wkt(),
+                    "transform": list(self.transform)[0:6],
                     'bounds': self.bounds,
                     'resolution': [list(self.transform)[0], list(self.transform)[4]],
                     'azimuth_res': self.azimuth_resolution,
@@ -233,57 +246,49 @@ class SunPosCorrections:
                     'elev_path': self.elev_ds_path
                 }
             )
-            #template_ds = template_ds.chunk({'row': 1000, 'column': 1000})
+
             template_ds.to_zarr(self._zarr_path.as_posix(), mode='w', compute=False)
             for i, av in enumerate(self.resampled_azimuths):
                 for j, zv in enumerate(self.resampled_zeniths):
                     sv = insol.normalvector(zv, av)
                     shd = fast_doshade(self.datarray, np.array([av, zv]), self.data_res)
-                    hs = insol.hillshading(dem=self.datarray, dlxy=self.data_res, sunv=sv)
-                    cf = shd * hs
+                    if plane_type == "poa":
+                        hs = insol.hillshading(dem=self.datarray, dlxy=self.data_res, sunv=sv)
+                        cf = shd * hs
+                    else:
+                        cf = shd.copy()
                     cf_ds = xr.Dataset(
                         {
-                            "correction_factor": (['row', 'column', 'azimuth', 'zenith'], cf[:,:,None,None])
+                            "correction_factor": (['row', 'column', 'azimuth', 'zenith'], cf[:, :, None, None])
                         }
                     )
-                    #cf_ds = cf_ds.chunk({'row': 1000, 'column': 1000})
                     cf_ds.to_zarr(self._zarr_path.as_posix(),
                                 region={'azimuth': slice(i, i + 1), 'zenith': slice(j, j + 1)})
 
+            self._add_sky_view_factor(plane_type=plane_type)
             self.corrections = xr.open_zarr(self._zarr_path)
         else:
             raise NotImplementedError("Output types other than 'zarr' are not supported.")
 
-    def get_terrain_correction(self, azimuth: float, zenith: float) -> xr.DataArray:
-        subset = self.corrections.sel(azimuth=azimuth, zenith=zenith, method='nearest').correction_factor
+    def _add_sky_view_factor(self, plane_type: str):
+        arr = self.datarray.copy()
+        arr[np.isnan(arr)] = 0
+        svf_horizontal = sky_view_factor(dem=arr, resolution=self.data_res, compute_svf=True, compute_asvf=False,
+                                  compute_opns=False, svf_r_max=int(5000/self.data_res), no_data=0)['svf']
+        if plane_type == "poa":
+            sa_rads = slope_aspect(arr, resolution_x=self.data_res, resolution_y=self.data_res, output_units="radian")["slope"]
+            svf_corr = (1 + np.cos(sa_rads))/2
+            svf = svf_corr * svf_horizontal
+        else:
+            svf = svf_horizontal.copy()
 
-        return subset
+        svf_ds = xr.Dataset(
+            {
+                "sky_view_factor": (["row", "column"], svf[:, :])
+            }
+        )
 
-    def get_nearest_sunpos(self,
-                           azimuth: float | list[float] | np.ndarray,
-                           zenith: float | list[float] | np.ndarray,
-                           return_ids: bool = False
-                           ) -> pd.DataFrame:
-        """Returns a dataframe of the interpolated, or nearest, sun-position.
-
-        Args:
-            azimuth:
-            zenith:
-
-        Returns:
-
-        """
-        aidx = np.searchsorted(self.resampled_azimuths, azimuth)
-        aidx = np.where(aidx == self.resampled_azimuths.size, self.resampled_azimuths.size - 1, aidx)
-        zidx = np.searchsorted(self.resampled_zeniths, zenith)
-        zidx = np.where(zidx == self.resampled_zeniths.size, self.resampled_zeniths.size - 1, zidx)
-        df = pd.DataFrame({'azimuth_nearest': self.resampled_azimuths[aidx],
-                           'zenith_nearest': self.resampled_zeniths[zidx]})
-        if return_ids:
-            df['azimuth_idx'] = aidx
-            df['zenith_idx'] = zidx
-
-        return df
+        svf_ds.to_zarr(self._zarr_path.as_posix(), mode="a")
 
     def plot_sunpositions(self):
         fig, axes = plt.subplots(nrows=1, ncols=2, figsize=(10, 5))
@@ -297,7 +302,7 @@ class SunPosCorrections:
         plt.show()
 
     def plot_corrections(self, azimuth: float, zenith: float):
-        sel = self.get_terrain_correction(azimuth=azimuth, zenith=zenith)
+        sel = self.corrections.sel(azimuth=azimuth, zenith=zenith, method='nearest').correction_factor
         fig, ax = plt.subplots(nrows=1, ncols=1, figsize=(8, 8))
         im = ax.imshow(sel.values, extent=(self.bounds[0], self.bounds[2], self.bounds[1], self.bounds[3]), cmap='gray')
         ax.set_xlabel('X Coordinate')
@@ -306,21 +311,41 @@ class SunPosCorrections:
         plt.colorbar(im)
         plt.show()
 
+    # @staticmethod
+    # def load_from_dataset(dset: str | Path | xr.Dataset):
+    #     if isinstance(dset, (str, Path)):
+    #         try:
+    #             dset = xr.open_dataset(dset)
+    #         except PermissionError:
+    #             dset = xr.open_zarr(dset)
+    #
+    #     tfrm = Affine(*dset.attrs['transform'])
+    #     bounds = tuple(dset.attrs['bounds'])
+    #     resolution = tuple(dset.attrs['resolution'])
+    #     crs = CRS.from_wkt(dset.attrs['crs'])
+    #     elev_fp = dset.attrs['elev_path']
+    #     az_res = dset.attrs['azimuth_res']
+    #     zn_res = dset.attrs['zenith_res']
+    #     if len(dset.attrs['elev_path']) == 0:
+    #         array = dset.isel(azimuth=0, zenith=0).correction_factor.values
+    #         dem_arr = Dem(array, tfrm, resolution, crs, bounds)
+    #     else:
+    #         dem_arr = Dem.load_raster(Path(dset.attrs['elev_path']))
+    #
+    #     spcor = SunPosCorrections(dem_arr, az_res, zn_res, corrections_dset=dset)
+    #
+        # return spcor
+
     def _get_all_sunpos(self):
-        min_bound = sunpos_timeseries(self.latlonbounds[1], self.latlonbounds[0], '2024-01-01 00:00:00', '2024-12-31 23:59:00', freq='10min')
-        max_bound = sunpos_timeseries(self.latlonbounds[3], self.latlonbounds[2], '2024-01-01 00:00:00', '2024-12-31 23:59:00', freq='10min')
+        min_bound = sunpos_timeseries(self.latlonbounds[1], self.latlonbounds[0], '2024-01-01 00:00:00',
+                                      '2024-12-31 23:59:00', freq='10min')
+        max_bound = sunpos_timeseries(self.latlonbounds[3], self.latlonbounds[2], '2024-01-01 00:00:00',
+                                      '2024-12-31 23:59:00', freq='10min')
         loc_sunpos = pd.concat([min_bound, max_bound]).reset_index(drop=True)
 
         return loc_sunpos
 
     def _make_sunpos_grid(self):
-        """
-
-        Args:
-
-        Returns:
-
-        """
         min_z = self._ref_sunpos.loc[self._ref_sunpos['zenith'].idxmin(), 'zenith']
         max_z = self._ref_sunpos.loc[self._ref_sunpos['zenith'].idxmax(), 'zenith']
         min_a = self._ref_sunpos.loc[self._ref_sunpos['azimuth'].idxmin(), 'azimuth']
@@ -363,30 +388,313 @@ class SunPosCorrections:
 
         return fdf.round(2)
 
-    @staticmethod
-    def load_from_dataset(dset: str | Path | xr.Dataset):
-        if isinstance(dset, (str, Path)):
-            try:
-                dset = xr.open_dataset(dset)
-            except PermissionError:
-                dset = xr.open_zarr(dset)
 
-        tfrm = Affine(*dset.attrs['transform'])
-        bounds = tuple(dset.attrs['bounds'])
-        resolution = tuple(dset.attrs['resolution'])
-        crs = CRS.from_wkt(dset.attrs['crs'])
-        elev_fp = dset.attrs['elev_path']
-        az_res = dset.attrs['azimuth_res']
-        zn_res = dset.attrs['zenith_res']
-        if len(dset.attrs['elev_path']) == 0:
-            array = dset.isel(azimuth=0, zenith=0).correction_factor.values
-            dem_arr = Dem(array, tfrm, resolution, crs, bounds)
+class CorrectionApplication:
+    def __init__(self,
+                 correction_rasters: xr.Dataset | None = None,
+                 geometries: Point | Polygon | None = None,
+                 solrad_data: xr.DataArray | pd.Series | None = None):
+        self.correction_rasters = correction_rasters
+        self.geometries = geometries
+        self.sequenced_correction_factors = None
+        self.extracted_correction_factors = None
+        self.decomposition_results = None
+        self.master_correction_factors = None
+        self.solrad_corrected = None
+        self._decomposition_times = None
+        self._timeseries = None
+        self._geoms_4326 = None
+        if correction_rasters is None:
+            self._corr_ras = None
         else:
-            dem_arr = Dem.load_raster(Path(dset.attrs['elev_path']))
+            self.corr_ras = correction_rasters
+        if solrad_data is None:
+            self._solrad = None
+        else:
+            self.solrad = solrad_data
+        if geometries is None:
+            self._geoms = None
+        else:
+            self.geoms = geometries
 
-        spcor = SunPosCorrections(dem_arr, az_res, zn_res, corrections_dset=dset)
+    @property
+    def corr_ras(self) -> xr.Dataset:
+        if self._corr_ras is None:
+            raise ValueError("No correction_rasters dataset has been provided yet.")
+        else:
+            return self._corr_ras
 
-        return spcor
+    @corr_ras.setter
+    def corr_ras(self, raster_dataset: xr.Dataset | xr.Dataset) -> None:
+        if not isinstance(raster_dataset, xr.Dataset):
+            raise TypeError(f"Expected xarray.Dataset, got {type(raster_dataset).__name__}")
+        req_vars = {"correction_factor", "sky_view_factor"}
+        missing_vars = req_vars - set(raster_dataset.data_vars)
+        if missing_vars:
+            raise ValueError(
+                f"Dataset is missing required variables: {missing_vars}. "
+                f"Found: {list(raster_dataset.data_vars)}")
+        req_cf_dims = {"azimuth", "y", "x", "zenith"}
+        cf_da = raster_dataset["correction_factor"]
+        if set(cf_da.dims) != req_cf_dims:
+            raise ValueError(f"'correction_factor' must have dims {req_cf_dims}, got {cf_da.dims}")
+        svf_da = raster_dataset["sky_view_factor"]
+        if set(svf_da.dims) != {"y", "x"}:
+            raise ValueError(f"'sky_view_factor' must have dims {{'y', 'x'}}, got {svf_da.dims}")
+
+        self._corr_ras = raster_dataset
+
+    @property
+    def geoms(self) -> gpd.GeoDataFrame:
+        if self._geoms is None:
+            raise ValueError("No geometry dataset has been provided yet.")
+        else:
+            return self._geoms
+
+    @geoms.setter
+    def geoms(self, geometries: Point | Polygon | gpd.GeoSeries | gpd.GeoDataFrame,
+              geometry_crs: str | int | None = None,
+              geom_names: list | pd.Series | None = None) -> gpd.GeoDataFrame:
+        # create gdf from geometires input
+        if isinstance(geometries, (Point, Polygon)):
+            gdf = gpd.GeoDataFrame(geometry=[geometries], crs=geometry_crs)
+        elif isinstance(geometries, gpd.GeoSeries):
+            gdf = gpd.GeoDataFrame(geometry=geometries)
+        elif isinstance(geometries, gpd.GeoDataFrame):
+            gdf = geometries.copy()
+        else:
+            raise TypeError(
+                f"Expected Point, Polygon, GeoSeries, or GeoDataFrame, got {type(geometries).__name__}.")
+        # define or convert crs to 5071
+        if geometry_crs is not None:
+            gdf = gdf.set_crs(geometry_crs, allow_override=True)
+        elif gdf.crs is None:
+            raise TypeError(f"The 'geometry_crs' argument is required.")
+        if gdf.crs.to_epsg() != 5071:
+            gdf = gdf.to_crs(epsg=5071)
+
+        if "geom_name" in gdf.columns:
+            pass
+        elif isinstance(geom_names, (list, pd.Series)):
+            if len(geom_names) != len(gdf):
+                raise ValueError(
+                    f"Length of names ({len(geom_names)}) must match number of geometries ({len(gdf)}).")
+            else:
+                gdf["geom_name"] = geom_names
+        else:
+            raise TypeError(
+                f"No 'geom_name' column found in gdf. Provide list or pd.Series.")
+        gdf.reset_index(drop=True, inplace=True)
+
+        self._geoms = gdf
+
+    @property
+    def solrad(self) -> xr.DataArray:
+        if self._solrad is None:
+            raise ValueError("No solrad dataset has been provided yet.")
+        else:
+            return self._solrad
+
+    @solrad.setter
+    def solrad(self, dataset: xr.DataArray | pd.DataFrame) -> None:
+        if isinstance(dataset, pd.DataFrame):
+            if dataset.index.name != "time":
+                raise ValueError(f"Expected DataFrame index to be named 'time', got '{dataset.index.name}'.")
+            else:
+                xda = xr.DataArray(
+                    data=dataset.to_numpy(),
+                    dims=("time", "location"),
+                    coords={"time": dataset.index, "location": dataset.columns})
+        elif isinstance(dataset, xr.DataArray):
+            if dataset.dims != ("time", "location"):
+                raise ValueError(f"Expected dimensions ('time', 'location'), got {dataset.dims}.")
+            else:
+                xda = dataset.copy()
+        else:
+            raise TypeError(f"Expected xr.DataArray or pd.DataFrame, got {type(dataset).__name__}.")
+
+        # Extract and validate the time coordinate as a DatetimeIndex
+        time_idx = xda.indexes.get("time")
+        if not isinstance(time_idx, pd.DatetimeIndex):
+            try:
+                time_idx = pd.to_datetime(xda.coords["time"].values)
+            except Exception as e:
+                raise TypeError("The 'time' coordinate could not be converted to a DatetimeIndex.") from e
+
+        if time_idx.tz is None:
+            time_idx = time_idx.tz_localize("America/Phoenix")
+        elif str(time_idx.tz) != "America/Phoenix":
+            time_idx = time_idx.tz_convert("America/Phoenix")
+
+        xda = xda.assign_coords(time=time_idx)
+        xda = xda.rename('solrad')
+
+        self._solrad = xda
+
+    def sequence_correction_factors(self, start: str, end: str, freq: str = "5min",
+                                    tz: str = "America/Phoenix") -> None:
+        raster_centroid = self._raster_centroid()
+
+        if self.extracted_correction_factors is None:
+            self._extract_from_arrays()
+        cf_xda = self.extracted_correction_factors["correction_factor"]
+
+        end_dt = datetime.strptime(end, "%Y-%m-%d") + timedelta(days=1)
+        ts_df = sunpos_timeseries(lat=raster_centroid.y, lon=raster_centroid.x, start=start,
+                                  end=end_dt.strftime("%Y-%m-%d"), freq=freq, return_julian=True)
+        ts_list = []
+        cf_list = []
+        for j in range(0, len(ts_df)):
+            t = ts_df.iloc[j].date
+            a = ts_df.iloc[j].azimuth
+            z = ts_df.iloc[j].zenith
+            cf = cf_xda.sel(azimuth=a, zenith=z, method="nearest").values
+            ts_list.append(t)
+            cf_list.append(cf)
+        if "geom_name" in self.geoms.columns:
+            cf_df = pd.DataFrame(np.array(cf_list), columns=self.geoms["geom_name"].to_numpy(), index=ts_list)
+        else:
+            cf_df = pd.DataFrame(np.array(cf_list), index=ts_list)
+        cf_df = cf_df.tz_localize(None).tz_localize(tz)
+
+        self._timeseries = ts_df
+        self.sequenced_correction_factors =  cf_df
+
+    def apply_master_corrections(self, plane_type: str) -> None:
+        # check that all required property matches
+        self._location_order_check()
+        # define times and points
+        self._define_downscale_timesteps()
+        self._define_downscale_points()
+
+        if plane_type not in ("ghi", "poa"):
+            raise ValueError(
+                f"Invalid plane_type {plane_type!r}. Must be one of ('flat', 'slope').")
+        decomp_xds_list = []
+        cf_xda_list = []
+        for i, j in enumerate(self.solrad.location.values):
+            # index solar radiation and location geometry
+            sr = self.solrad.sel(location=j)
+            point = self._decomposition_points["geometry"].iloc[i]
+            # run decomposition model
+            decomp_df = self._downscale_daily_ghi(sr=sr, pnt=point)
+            df = decomp_df.join(self.sequenced_correction_factors[j].rename("correction_factor"))
+            df.fillna(0, inplace=True)
+            # calculate master correction factor
+            svf = self.extracted_correction_factors["sky_view_factor"].sel(geometry=j).values
+            ghi_daily = df["ghi"].resample("D").sum()
+            if plane_type == "ghi":
+                df["corrected_ghi"] = (df["bhi"] * df["correction_factor"]) + (df["dhi"] * svf)
+                corr_ghi_daily = df["corrected_ghi"].resample("D").sum()
+                cf = (corr_ghi_daily / ghi_daily)
+            else:
+                df["poa"] = (df["dni"] * df["correction_factor"]) + (df["dhi"] * svf)
+                poa_daily = df["poa"].resample("D").sum()
+                cf = (poa_daily / ghi_daily)
+            # store master correction factors
+            cf.name = "master_correction_factor"
+            cf.index.name = "time"
+            cf_xda_list.append(cf.to_xarray().expand_dims(location=[j], axis=1))
+            # store decomposition model results
+            df.index.name = 'time'
+            decomp_xds_list.append(df.to_xarray().expand_dims(location=[j], axis=1))
+        self.master_correction_factors = xr.concat(cf_xda_list, dim='location')
+        decomp_xds = xr.concat(decomp_xds_list, dim='location')
+        self.decomposition_results = decomp_xds
+        print("Applying master correction factors to self.solrad. Retrieve results from self.solrad_corrected.")
+        xds = (self.solrad * self.master_correction_factors).to_dataset(name="solrad_corrected")
+        self.solrad_corrected = xds.assign(solrad=self.solrad)
+
+    def _extract_from_arrays(self, extract_as_points: bool = False):
+        g = self.geoms.copy()
+        geom_types = set(self.geoms.geometry.geom_type)
+        if geom_types.issubset({"Polygon"}):
+            if extract_as_points:
+                g.geometry = g.geometry.centroid
+                cf_e = self.corr_ras[["correction_factor"]].xvec.extract_points(g.geometry.centroid, x_coords="x",
+                                                                             y_coords="y").compute()
+                svf_e = self.corr_ras[["sky_view_factor"]].xvec.extract_points(g.geometry.centroid, x_coords="x",
+                                                                           y_coords="y").compute()
+            else:
+                cf_e = self.corr_ras[["correction_factor"]].xvec.zonal_stats(g.geometry, x_coords="x", y_coords="y",
+                                                                          stats="mean", method="exactextract").compute()
+                svf_e = self.corr_ras[["sky_view_factor"]].xvec.zonal_stats(g.geometry, x_coords="x", y_coords="y",
+                                                                        stats="mean", method="exactextract").compute()
+        elif geom_types.issubset({"Point"}):
+            cf_e = self.corr_ras[["correction_factor"]].xvec.extract_points(points=g.geometry, x_coords="x",
+                                                                            y_coords="y").compute()
+            svf_e = self.corr_ras[["sky_view_factor"]].xvec.extract_points(points=g.geometry, x_coords="x",
+                                                                           y_coords="y").compute()
+        else:
+            raise ValueError(
+                f"Unsupported or mixed geometry types found: {geom_types}. "
+                "Provide either all Points or all Polygons.")
+
+        cf_e = cf_e.assign_coords(geometry=g['geom_name'].to_numpy())
+        svf_e = svf_e.assign_coords(geometry=g['geom_name'].to_numpy())
+        e = xr.merge([cf_e, svf_e])
+
+        self.extracted_correction_factors = e
+
+    def _raster_centroid(self):
+        y = (self.corr_ras["y"].min() + self.corr_ras["y"].max()) / 2.0
+        x = (self.corr_ras["x"].min() + self.corr_ras["x"].max()) / 2.0
+        centroid = gpd.GeoSeries([Point(x, y)], crs=5071).to_crs(epsg=4326)[0]
+        return centroid
+
+    def _location_order_check(self):
+        # check and reorder self.solrad to match self.geoms
+        target_order = list(self.geoms["geom_name"])
+        if list(self.solrad.location) == target_order:
+            pass
+        else:
+            warnings.warn("self.solrad locations and self.geoms['geom_name'] do not match. Reordering now.",
+                          UserWarning)
+            self.solrad = self.solrad.sel(location=target_order)
+        # check and reorder self.extracted_correction_factors to match self.geoms
+        if list(self.extracted_correction_factors.geometry) == target_order:
+            pass
+        else:
+            warnings.warn("self.extracted_correction_factors and self.geoms['geom_name'] do not match. Reordering now.",
+                          UserWarning)
+            self.extracted_correction_factors = self.extracted_correction_factors.sel(geometry=target_order)
+        # check and reorder self.extracted_correction_factors to match self.geoms
+        if list(self.sequenced_correction_factors.columns) == target_order:
+            pass
+        else:
+            warnings.warn(
+                "self.solrad locations and self.sequenced_correction_factors.columns do not match. Reordering now.",
+                UserWarning)
+            self.sequenced_correction_factors = self.sequenced_correction_factors[
+                target_order]
+
+    def _define_downscale_timesteps(self):
+        time_ind = self.solrad.to_pandas().index
+        self._decomposition_times = pd.date_range(start=time_ind.min(), end=time_ind.max() + pd.Timedelta(days=1),
+                              freq='5min', tz='America/Phoenix', inclusive='left')
+
+    def _define_downscale_points(self):
+        geoms_4326 = self.geoms.to_crs(4326)
+        if geoms_4326.geom_type.isin(['Polygon']).any():
+            geoms_4326['geometry'] = geoms_4326.centroid
+        self._decomposition_points = geoms_4326
+
+    def _downscale_daily_ghi(self, sr: xr.DataArray, pnt: Point) -> pd.DataFrame:
+        location = Location(pnt.y, pnt.x, altitude=sr['elev'].values)
+        # scale daily solrad to 5 minute
+        clearsky_5m = location.get_clearsky(self._decomposition_times, model='ineichen')
+        ghi_cs_mean = clearsky_5m['ghi'].resample('D').mean()
+        scaling = pd.Series((sr.to_series() / ghi_cs_mean.values), index=ghi_cs_mean.index).clip(lower=0.0,
+                                                                                                 upper=1.2)
+        scaling_5m = scaling.reindex(self._decomposition_times, method='ffill')
+        scaled_ghi_5m = clearsky_5m['ghi'] * scaling_5m
+        # decomposition model and calculate horizonal direct
+        solar_pos = location.get_solarposition(self._decomposition_times)
+        erbs_out = erbs_driesse(ghi=scaled_ghi_5m, zenith=solar_pos['apparent_zenith'],
+                                datetime_or_doy=self._decomposition_times.dayofyear)
+        decomp_df = pd.DataFrame({'ghi': scaled_ghi_5m, 'dni': erbs_out['dni'], 'dhi': erbs_out['dhi']})
+        decomp_df['bhi'] = (decomp_df['dni'] * np.cos(np.radians(solar_pos['apparent_zenith']))).clip(lower=0.0)
+        return decomp_df
 
 
 def sunpos_timeseries(lat: float,
@@ -397,27 +705,27 @@ def sunpos_timeseries(lat: float,
                       timezone: int = -7,
                       return_julian: bool = False):
     """
-
     Args:
-        lat:
-        lon:
+        lat: latitude projected in EPSG:4326
+        lon: longitude projected in EPSG:4326
         start:
         end:
         freq:
         timezone:
 
     Returns:
-
     """
-    dates = pd.date_range(start, end, freq=freq)
+
+    # dates = pd.date_range(start, end, freq=freq, tz='UTC')
+    dates = pd.date_range(start, end, freq=freq, tz='America/Phoenix')
     jd = insol.julian_day(dates.year.values, dates.month.values, dates.day.values, dates.hour.values,
                           dates.minute.values)
-    dayl = insol.daylength(44, -110, jd, -7)
+    dayl = insol.daylength(lat, lon, jd, timezone)
     sunrise = dayl[0, :]
     sunset = dayl[1, :]
     shour = dates.hour.values + (dates.minute.values / 60.0) + (dates.second.values / 3600.0)
     day_hr_idx = np.where((sunrise < shour) & (sunset > shour))
-    sv = insol.sunvector(jd, 44, -110, -7)
+    sv = insol.sunvector(jd, lat, lon, timezone)
     sp = insol.sunpos(sv)
     azi = sp[0]
     zen = sp[1]
@@ -537,30 +845,6 @@ def doshade(dem, sv, res):
             n = n + 1
 
     return sombra
-
-# DEPRICATED - Use insolation package instead
-# def cgrad(dem, dlx, cArea=False):
-#     dly = dlx
-#     grad = np.gradient(dem)
-#     x_grad = grad[0] * 0.5 * dlx
-#     y_grad = grad[1] * 0.5 * dly
-#     z_grad = np.ones(dem.shape)
-#     z_grad = z_grad * dlx * dly
-#     cellArea = np.sqrt(x_grad ** 2 + y_grad ** 2 + z_grad ** 2)
-#     cellgr = np.stack([x_grad, y_grad, z_grad], axis=2)
-#     if cArea:
-#         return cellArea
-#     else:
-#         for i in np.arange(3):
-#             cellgr[:, :, i] = cellgr[:, :, i] / cellArea
-#
-#         return cellgr
-
-# Depricated - Uses insolation package instead
-# def hillshading(cgrad, sv):
-#     hsh = cgrad[:, :, 0] * sv[0] + cgrad[:, :, 1] * sv[1] + cgrad[:, :, 2] * sv[2]
-#     hsh = (hsh + np.abs(hsh)) / 2
-#     return hsh
 
 # to be safe, make sure all inputs are float64
 @jit(nopython=True)
