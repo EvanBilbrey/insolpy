@@ -127,9 +127,10 @@ class TerrainCorrections:
         self.verbose = verbose
         self.resampled_azimuths = None
         self.resampled_zeniths = None
-        self._zarr_path = None
         self._ref_sunpos = self._get_all_sunpos()
         self.sunpos_grid = self._make_sunpos_grid()
+        self._zarr_path = None
+
         if corrections_dset is None:
             self._terr_cor = None
         else:
@@ -165,11 +166,11 @@ class TerrainCorrections:
         Returns: xr.Dataset | None
             Depending on the output option, will return a xarray Dataset or None, as the correction surface for
             each sun-position will be appended to an archive when set to None.
-
         """
         if plane_type not in ("ghi", "poa"):
             raise ValueError(
                 f"Invalid plane_type {plane_type!r}. Must be one of ('ghi', 'poa').")
+
         if output is None:
             cf_array = np.empty((self.datarray.shape[0], self.datarray.shape[1], self.resampled_azimuths.size,
                                  self.resampled_zeniths.size))
@@ -207,7 +208,8 @@ class TerrainCorrections:
                     'resolution': [list(self.transform)[0], list(self.transform)[4]],
                     'azimuth_res': self.azimuth_resolution,
                     'zenith_res': self.zenith_resolution,
-                    'elev_path': self.elev_ds_path
+                    'elev_path': self.elev_ds_path,
+                    "plane_type": plane_type
                 }
             )
             self.corrections = corr_xds
@@ -239,11 +241,12 @@ class TerrainCorrections:
                 attrs={
                     "crs": self.crs.to_wkt(),
                     "transform": list(self.transform)[0:6],
-                    'bounds': self.bounds,
-                    'resolution': [list(self.transform)[0], list(self.transform)[4]],
-                    'azimuth_res': self.azimuth_resolution,
-                    'zenith_res': self.zenith_resolution,
-                    'elev_path': self.elev_ds_path
+                    "bounds": self.bounds,
+                    "resolution": [list(self.transform)[0], list(self.transform)[4]],
+                    "azimuth_res": self.azimuth_resolution,
+                    "zenith_res": self.zenith_resolution,
+                    "elev_path": self.elev_ds_path,
+                    "plane_type": plane_type
                 }
             )
 
@@ -259,11 +262,11 @@ class TerrainCorrections:
                         cf = shd.copy()
                     cf_ds = xr.Dataset(
                         {
-                            "correction_factor": (['row', 'column', 'azimuth', 'zenith'], cf[:, :, None, None])
+                            "correction_factor": (["row", "column", "azimuth", "zenith"], cf[:, :, None, None])
                         }
                     )
                     cf_ds.to_zarr(self._zarr_path.as_posix(),
-                                region={'azimuth': slice(i, i + 1), 'zenith': slice(j, j + 1)})
+                                region={'azimuth': slice(i, i + 1), "zenith": slice(j, j + 1)})
 
             self._add_sky_view_factor(plane_type=plane_type)
             self.corrections = xr.open_zarr(self._zarr_path)
@@ -294,8 +297,8 @@ class TerrainCorrections:
         fig, axes = plt.subplots(nrows=1, ncols=2, figsize=(10, 5))
         ax1 = axes[0]
         ax2 = axes[1]
-        self._ref_sunpos.plot(kind='scatter', x='azimuth', y='zenith', title='all possible sun positions', ax=ax1, s=1)
-        self.sunpos_grid.plot(kind='scatter', x='azimuth', y='zenith', title='resampled sun positions', ax=ax2, s=1)
+        self._ref_sunpos.plot(kind="scatter", x="azimuth", y="zenith", title="all possible sun positions", ax=ax1, s=1)
+        self.sunpos_grid.plot(kind="scatter", x="azimuth", y="zenith", title="resampled sun positions", ax=ax2, s=1)
         ax1.yaxis.set_inverted(True)
         ax2.yaxis.set_inverted(True)
         plt.tight_layout()
@@ -305,8 +308,8 @@ class TerrainCorrections:
         sel = self.corrections.sel(azimuth=azimuth, zenith=zenith, method='nearest').correction_factor
         fig, ax = plt.subplots(nrows=1, ncols=1, figsize=(8, 8))
         im = ax.imshow(sel.values, extent=(self.bounds[0], self.bounds[2], self.bounds[1], self.bounds[3]), cmap='gray')
-        ax.set_xlabel('X Coordinate')
-        ax.set_ylabel('Y Coordinate')
+        ax.set_xlabel("X Coordinate")
+        ax.set_ylabel("Y Coordinate")
         ax.set_title(f"azimuth={sel['azimuth'].values}, zenith={sel['zenith'].values}")
         plt.colorbar(im)
         plt.show()
@@ -396,6 +399,7 @@ class CorrectionApplication:
                  solrad_data: xr.DataArray | pd.Series | None = None):
         self.correction_rasters = correction_rasters
         self.geometries = geometries
+        self.plane_type = None
         self.sequenced_correction_factors = None
         self.extracted_correction_factors = None
         self.decomposition_results = None
@@ -531,14 +535,16 @@ class CorrectionApplication:
 
         self._solrad = xda
 
-    def sequence_correction_factors(self, start: str, end: str, freq: str = "5min",
+    def sequence_correction_factors(self, start: str | None = None, end: str | None = None, freq: str = "5min",
                                     tz: str = "America/Phoenix") -> None:
         raster_centroid = self._raster_centroid()
-
         if self.extracted_correction_factors is None:
             self._extract_from_arrays()
         cf_xda = self.extracted_correction_factors["correction_factor"]
 
+        if start is None or end is None:
+            start = np.datetime_as_string(self._solrad["time"].min().min(), unit='D')
+            end = np.datetime_as_string(self._solrad["time"].max().min(), unit='D')
         end_dt = datetime.strptime(end, "%Y-%m-%d") + timedelta(days=1)
         ts_df = sunpos_timeseries(lat=raster_centroid.y, lon=raster_centroid.x, start=start,
                                   end=end_dt.strftime("%Y-%m-%d"), freq=freq, return_julian=True)
@@ -560,16 +566,20 @@ class CorrectionApplication:
         self._timeseries = ts_df
         self.sequenced_correction_factors =  cf_df
 
-    def apply_master_corrections(self, plane_type: str) -> None:
+    def apply_master_corrections(self, plane_type: str | None = None) -> None:
         # check that all required property matches
         self._location_order_check()
         # define times and points
         self._define_downscale_timesteps()
         self._define_downscale_points()
 
+        if plane_type is None:
+            if "plane_type" in self._corr_ras.attrs:
+                plane_type = self._corr_ras.attrs["plane_type"]
         if plane_type not in ("ghi", "poa"):
             raise ValueError(
                 f"Invalid plane_type {plane_type!r}. Must be one of ('flat', 'slope').")
+
         decomp_xds_list = []
         cf_xda_list = []
         for i, j in enumerate(self.solrad.location.values):
